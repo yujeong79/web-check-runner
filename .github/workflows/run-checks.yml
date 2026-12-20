@@ -1,0 +1,93 @@
+name: Run Checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      pool:
+        description: "Worker pool (light or browser)"
+        required: true
+        default: "light"
+        type: choice
+        options:
+          - light
+          - browser
+      runner:
+        description: "Runner slot identifier"
+        required: true
+        type: string
+      nonce:
+        description: "Per-run non-secret HMAC nonce"
+        required: true
+        type: string
+      concurrency:
+        description: "Max concurrent jobs on this runner"
+        required: false
+        default: "128"
+        type: string
+      idle_sec:
+        description: "Idle exit timeout in seconds"
+        required: false
+        default: "120"
+        type: string
+      drain_sec:
+        description: "Graceful drain start in seconds"
+        required: false
+        default: "19800"
+        type: string
+      hard_sec:
+        description: "Hard exit deadline in seconds"
+        required: false
+        default: "20700"
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Execute worker
+        env:
+          WORKER_HUB_URL: ${{ secrets.WORKER_HUB_URL }}
+          WORKER_SECRET: ${{ secrets.WORKER_SECRET }}
+          WORKER_POOL: ${{ inputs.pool }}
+          WORKER_RUNNER: ${{ inputs.runner }}
+          WORKER_NONCE: ${{ inputs.nonce }}
+          WORKER_CONCURRENCY: ${{ inputs.concurrency }}
+          WORKER_IDLE_SEC: ${{ inputs.idle_sec }}
+          WORKER_DRAIN_SEC: ${{ inputs.drain_sec }}
+          WORKER_HARD_SEC: ${{ inputs.hard_sec }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]'):${WORKER_POOL}"
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
+          docker pull -q "${IMAGE}" >/dev/null 2>&1
+
+          EXTRA_ARGS=()
+          if [ "${WORKER_POOL}" = "browser" ]; then
+            EXTRA_ARGS+=(--shm-size=2g --pids-limit=1024)
+          else
+            EXTRA_ARGS+=(--pids-limit=4096)
+          fi
+
+          # Completely silent stdout/stderr so public Actions logs leak zero target/command data.
+          docker run --rm --init \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --memory=13g \
+            --tmpfs /tmp:size=4G,mode=1777 \
+            "${EXTRA_ARGS[@]}" \
+            -e WORKER_HUB_URL \
+            -e WORKER_SECRET \
+            -e WORKER_RUNNER \
+            -e WORKER_NONCE \
+            -e WORKER_CONCURRENCY \
+            -e WORKER_IDLE_SEC \
+            -e WORKER_DRAIN_SEC \
+            -e WORKER_HARD_SEC \
+            -e WORKER_QUIET=1 \
+            "${IMAGE}" >/dev/null 2>&1

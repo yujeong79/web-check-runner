@@ -1,0 +1,50 @@
+FROM golang:1.24-bookworm AS gobuild
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY *.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/web-check . \
+ && CGO_ENABLED=1 GOBIN=/out go install github.com/BishopFox/jsluice/cmd/jsluice@latest \
+ && CGO_ENABLED=0 GOBIN=/out go install github.com/denandz/sourcemapper@latest
+
+FROM mcr.microsoft.com/playwright/python:v1.66.0-noble
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash git curl jq ripgrep unzip dnsutils nmap ca-certificates coreutils \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir --break-system-packages playwright==1.66.0
+
+RUN set -eu; \
+    ARCH="$(uname -m)"; \
+    case "$ARCH" in \
+      x86_64) GOARCH=amd64; GBARCH=x86_64; GLARCH=x64 ;; \
+      aarch64|arm64) GOARCH=arm64; GBARCH=arm64; GLARCH=arm64 ;; \
+      *) GOARCH=amd64; GBARCH=x86_64; GLARCH=x64 ;; \
+    esac; \
+    mkdir -p /tmp/dl; cd /tmp/dl; \
+    curl -fsSL "https://github.com/projectdiscovery/httpx/releases/download/v1.13.1/httpx_1.13.1_linux_${GOARCH}.zip" -o httpx.zip && unzip -oq httpx.zip httpx -d /usr/local/bin; \
+    curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_${GOARCH}.zip" -o nuclei.zip && unzip -oq nuclei.zip nuclei -d /usr/local/bin; \
+    curl -fsSL "https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_${GOARCH}.zip" -o subfinder.zip && unzip -oq subfinder.zip subfinder -d /usr/local/bin; \
+    curl -fsSL "https://github.com/projectdiscovery/katana/releases/download/v1.9.0/katana_1.9.0_linux_${GOARCH}.zip" -o katana.zip && unzip -oq katana.zip katana -d /usr/local/bin; \
+    curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v2.3.0/ffuf_2.3.0_linux_${GOARCH}.tar.gz" | tar -xz -C /usr/local/bin ffuf; \
+    curl -fsSL "https://github.com/OJ/gobuster/releases/download/v3.8.2/gobuster_Linux_${GBARCH}.tar.gz" | tar -xz -C /usr/local/bin gobuster; \
+    curl -fsSL "https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_${GOARCH}.tar.gz" | tar -xz -C /usr/local/bin trufflehog; \
+    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${GLARCH}.tar.gz" | tar -xz -C /usr/local/bin gitleaks; \
+    curl -fsSL "https://github.com/lc/gau/releases/download/v2.2.4/gau_2.2.4_linux_${GOARCH}.tar.gz" | tar -xz -C /usr/local/bin gau; \
+    curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_${GBARCH}.tar.gz" | tar -xz -C /usr/local/bin crane; \
+    chmod +x /usr/local/bin/httpx /usr/local/bin/nuclei /usr/local/bin/subfinder /usr/local/bin/katana /usr/local/bin/ffuf /usr/local/bin/gobuster /usr/local/bin/trufflehog /usr/local/bin/gitleaks /usr/local/bin/gau /usr/local/bin/crane; \
+    rm -rf /tmp/dl
+
+COPY --from=gobuild /out/web-check /out/jsluice /out/sourcemapper /usr/local/bin/
+
+RUN git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git /opt/nuclei-templates \
+ && ln -sfn /opt/nuclei-templates /root/nuclei-templates
+
+COPY sw_verify_cred.py /usr/local/bin/sw-verify-cred
+RUN chmod +x /usr/local/bin/sw-verify-cred /usr/local/bin/web-check
+
+ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
+    WORKER_QUIET=1
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/web-check"]

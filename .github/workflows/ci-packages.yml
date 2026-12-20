@@ -1,0 +1,53 @@
+name: CI Packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "*.go"
+      - "go.mod"
+      - "go.sum"
+      - "sw_verify_cred.py"
+      - "Dockerfile.*"
+      - ".github/workflows/ci-packages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pool: [light, browser]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        id: meta
+        run: echo "image=ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ${{ matrix.pool }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.pool }}
+          push: true
+          tags: ${{ steps.meta.outputs.image }}:${{ matrix.pool }}
+          cache-from: type=gha,scope=${{ matrix.pool }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.pool }}
