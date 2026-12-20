@@ -17,11 +17,15 @@ public keys (`valid: false`). Prints deterministic JSON with masked key output.
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+DEFAULT_MIN_BALANCE_USD = 10.0
+CNY_PER_USD = 7.2
 
 
 PROVIDERS = [
@@ -165,6 +169,54 @@ def _is_quota_error(code: int, text: str) -> bool:
     return False
 
 
+def _to_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, str):
+            val = val.strip().replace(",", "")
+            if not val:
+                return None
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return None
+        return f
+    except Exception:
+        return None
+
+
+def _apply_balance_gate(
+    provider: str,
+    balance_usd: float,
+    balance_detail: str,
+    min_balance_usd: float,
+    res: dict,
+    status_code: int = 200,
+) -> bool:
+    """Record queried balance and short-circuit with billable=False if below threshold or <= 0."""
+    rounded = round(float(balance_usd), 4)
+    res["balance_usd"] = rounded
+    res["balance_detail"] = balance_detail
+    if balance_usd < min_balance_usd or balance_usd <= 0:
+        res["valid"] = True
+        res["billable"] = False
+        res["low_balance"] = True
+        if balance_usd <= 0:
+            res["quota_exhausted"] = True
+        res["status_code"] = status_code
+        suffix = f" ({balance_detail})" if balance_detail else ""
+        if balance_usd <= 0:
+            res["detail"] = (
+                f"valid {provider} key but balance ${rounded:.4f} USD is zero/negative{suffix}; skipped 1-token probe"
+            )
+        else:
+            res["detail"] = (
+                f"valid {provider} key but balance ${rounded:.4f} USD is below ${min_balance_usd:.2f} threshold{suffix}; skipped 1-token probe"
+            )
+        return True
+    return False
+
+
 def _probe_openai_compat(
     provider: str,
     base_url: str,
@@ -228,7 +280,7 @@ def _probe_openai_compat(
         res["detail"] = f"rejected/inactive ({code}{suffix}): {err}"
 
 
-def _probe_deepseek(key: str, model: str, timeout: int, ua: dict, res: dict):
+def _probe_deepseek(key: str, model: str, timeout: int, ua: dict, res: dict, min_balance_usd: float = DEFAULT_MIN_BALANCE_USD):
     headers = {**ua, "Authorization": f"Bearer {key}"}
     bcode, bdata, _ = http_json("https://api.deepseek.com/user/balance", headers, timeout=timeout)
     meta = ""
@@ -236,6 +288,30 @@ def _probe_deepseek(key: str, model: str, timeout: int, ua: dict, res: dict):
         infos = bdata.get("balance_infos") or []
         summary = ", ".join(f"{i.get('currency')}={i.get('total_balance')}" for i in infos if isinstance(i, dict))
         meta = f"available={bdata.get('is_available')}, balance=[{summary}]"
+        total_usd = 0.0
+        parsed_any = False
+        for item in infos:
+            if not isinstance(item, dict):
+                continue
+            curr = str(item.get("currency", "")).strip().upper()
+            val = _to_float(item.get("total_balance"))
+            if val is None:
+                continue
+            if curr == "USD":
+                total_usd += val
+                parsed_any = True
+            elif curr in ("CNY", "RMB"):
+                total_usd += val / CNY_PER_USD
+                parsed_any = True
+        if bdata.get("is_available") is False:
+            bal = total_usd if parsed_any else 0.0
+            if bal > 0:
+                bal = 0.0
+            if _apply_balance_gate("deepseek", bal, meta, min_balance_usd, res, status_code=bcode):
+                return
+        elif parsed_any:
+            if _apply_balance_gate("deepseek", total_usd, meta, min_balance_usd, res, status_code=bcode):
+                return
     elif bcode in (401, 403):
         res["status_code"] = bcode
         res["detail"] = f"rejected/inactive ({bcode}): {_err_text(bdata)}"
@@ -244,18 +320,49 @@ def _probe_deepseek(key: str, model: str, timeout: int, ua: dict, res: dict):
     _probe_openai_compat("deepseek", base_url, default_model, prefixes, key, model, timeout, ua, res, meta_note=meta)
 
 
-def _probe_openrouter(key: str, model: str, timeout: int, ua: dict, res: dict):
+def _probe_openrouter(key: str, model: str, timeout: int, ua: dict, res: dict, min_balance_usd: float = DEFAULT_MIN_BALANCE_USD):
     headers = {**ua, "Authorization": f"Bearer {key}"}
     kcode, kdata, _ = http_json("https://openrouter.ai/api/v1/auth/key", headers, timeout=timeout)
-    meta_note = ""
+    meta_parts = []
+    limit_remaining = None
+    account_remaining = None
+    is_free_tier = None
     if kcode == 200 and isinstance(kdata, dict) and isinstance(kdata.get("data"), dict):
         d = kdata["data"]
-        meta_note = f"label={d.get('label', '')}, limit={d.get('limit')}, usage={d.get('usage')}, free_tier={d.get('is_free_tier')}"
+        limit = _to_float(d.get("limit"))
+        usage = _to_float(d.get("usage"))
+        limit_remaining = _to_float(d.get("limit_remaining"))
+        if limit_remaining is None and limit is not None and usage is not None:
+            limit_remaining = limit - usage
+        is_free_tier = d.get("is_free_tier")
+        meta_parts.append(
+            f"label={d.get('label', '')}, limit={d.get('limit')}, limit_remaining={limit_remaining}, usage={d.get('usage')}, free_tier={is_free_tier}"
+        )
+
+        ccode, cdata, _ = http_json("https://openrouter.ai/api/v1/credits", headers, timeout=timeout)
+        if ccode == 200 and isinstance(cdata, dict) and isinstance(cdata.get("data"), dict):
+            cd = cdata["data"]
+            total_credits = _to_float(cd.get("total_credits"))
+            total_usage = _to_float(cd.get("total_usage"))
+            if total_credits is not None and total_usage is not None:
+                account_remaining = total_credits - total_usage
+                meta_parts.append(f"credits_remaining={round(account_remaining, 4)}")
+
+        meta_note = "; ".join(meta_parts)
+        candidates = [v for v in (limit_remaining, account_remaining) if v is not None]
+        if candidates:
+            effective_usd = min(candidates)
+            if _apply_balance_gate("openrouter", effective_usd, meta_note, min_balance_usd, res, status_code=kcode):
+                return
+        elif is_free_tier is True:
+            if _apply_balance_gate("openrouter", 0.0, meta_note, min_balance_usd, res, status_code=kcode):
+                return
     elif kcode in (401, 403):
         res["status_code"] = kcode
         res["detail"] = f"rejected/inactive ({kcode}): {_err_text(kdata)}"
         return
 
+    meta_note = "; ".join(meta_parts)
     _probe_openai_compat(
         "openrouter",
         "https://openrouter.ai/api/v1",
@@ -271,6 +378,84 @@ def _probe_openrouter(key: str, model: str, timeout: int, ua: dict, res: dict):
     if kcode == 200 and not res["valid"]:
         res["valid"] = True
         res["quota_exhausted"] = True
+
+
+def _probe_moonshot(key: str, model: str, timeout: int, ua: dict, res: dict, min_balance_usd: float = DEFAULT_MIN_BALANCE_USD):
+    headers = {**ua, "Authorization": f"Bearer {key}"}
+    bcode, bdata, _ = http_json("https://api.moonshot.cn/v1/users/me/balance", headers, timeout=timeout)
+    meta = ""
+    if bcode == 200 and isinstance(bdata, dict):
+        d = bdata.get("data") if isinstance(bdata.get("data"), dict) else bdata
+        avail_cny = _to_float(d.get("available_balance"))
+        if avail_cny is not None:
+            usd = avail_cny / CNY_PER_USD
+            meta = f"available_balance={avail_cny} CNY (~${usd:.4f} USD)"
+            if _apply_balance_gate("moonshot", usd, meta, min_balance_usd, res, status_code=bcode):
+                return
+    elif bcode in (401, 403):
+        res["status_code"] = bcode
+        res["detail"] = f"rejected/inactive ({bcode}): {_err_text(bdata)}"
+        return
+    base_url, default_model, prefixes = OPENAI_COMPAT_PLATFORMS["moonshot"]
+    _probe_openai_compat("moonshot", base_url, default_model, prefixes, key, model, timeout, ua, res, meta_note=meta)
+
+
+def _probe_siliconflow(key: str, model: str, timeout: int, ua: dict, res: dict, min_balance_usd: float = DEFAULT_MIN_BALANCE_USD):
+    headers = {**ua, "Authorization": f"Bearer {key}"}
+    bcode, bdata, _ = http_json("https://api.siliconflow.cn/v1/user/info", headers, timeout=timeout)
+    meta = ""
+    if bcode == 200 and isinstance(bdata, dict):
+        d = bdata.get("data") if isinstance(bdata.get("data"), dict) else bdata
+        total_cny = _to_float(d.get("totalBalance"))
+        if total_cny is None:
+            total_cny = _to_float(d.get("balance"))
+        if total_cny is not None:
+            usd = total_cny / CNY_PER_USD
+            meta = f"totalBalance={total_cny} CNY (~${usd:.4f} USD)"
+            if _apply_balance_gate("siliconflow", usd, meta, min_balance_usd, res, status_code=bcode):
+                return
+    elif bcode in (401, 403):
+        res["status_code"] = bcode
+        res["detail"] = f"rejected/inactive ({bcode}): {_err_text(bdata)}"
+        return
+    base_url, default_model, prefixes = OPENAI_COMPAT_PLATFORMS["siliconflow"]
+    _probe_openai_compat("siliconflow", base_url, default_model, prefixes, key, model, timeout, ua, res, meta_note=meta)
+
+
+def _probe_openai_compat_with_balance(
+    endpoint: str,
+    key: str,
+    model: str,
+    timeout: int,
+    ua: dict,
+    res: dict,
+    min_balance_usd: float = DEFAULT_MIN_BALANCE_USD,
+):
+    base = endpoint.strip().rstrip("/")
+    billing_base = base if base.endswith("/v1") else f"{base}/v1"
+    headers = {**ua, "Authorization": f"Bearer {key}"}
+    meta = ""
+    scode, sdata, _ = http_json(f"{billing_base}/dashboard/billing/subscription", headers, timeout=timeout)
+    if scode == 200 and isinstance(sdata, dict):
+        hard_limit = _to_float(sdata.get("hard_limit_usd"))
+        if hard_limit is None:
+            hard_limit = _to_float(sdata.get("system_hard_limit_usd"))
+        if hard_limit is not None:
+            used_usd = 0.0
+            ucode, udata, _ = http_json(
+                f"{billing_base}/dashboard/billing/usage?start_date=2020-01-01&end_date=2099-12-31",
+                headers,
+                timeout=timeout,
+            )
+            if ucode == 200 and isinstance(udata, dict):
+                total_usage_cents = _to_float(udata.get("total_usage"))
+                if total_usage_cents is not None:
+                    used_usd = total_usage_cents / 100.0
+            remaining_usd = hard_limit - used_usd
+            meta = f"hard_limit_usd={hard_limit}, used_usd={used_usd:.4f}, remaining_usd={remaining_usd:.4f}"
+            if _apply_balance_gate("openai-compat", remaining_usd, meta, min_balance_usd, res, status_code=scode):
+                return
+    _probe_openai_compat("openai-compat", base, model, (), key, model, timeout, ua, res, meta_note=meta)
 
 
 def _probe_anthropic(key: str, model: str, timeout: int, ua: dict, res: dict):
@@ -480,7 +665,14 @@ def _probe_elevenlabs(key: str, timeout: int, ua: dict, res: dict):
         res["detail"] = f"rejected/inactive ({code}): {_err_text(data)}"
 
 
-def verify(provider: str, key: str, endpoint: str = "", model: str = "", timeout: int = 15) -> dict:
+def verify(
+    provider: str,
+    key: str,
+    endpoint: str = "",
+    model: str = "",
+    timeout: int = 15,
+    min_balance_usd: float = DEFAULT_MIN_BALANCE_USD,
+) -> dict:
     key = key.strip()
     auto_detected = provider == "auto"
     if auto_detected:
@@ -490,6 +682,9 @@ def verify(provider: str, key: str, endpoint: str = "", model: str = "", timeout
         "valid": False,
         "billable": False,
         "quota_exhausted": False,
+        "low_balance": False,
+        "balance_usd": None,
+        "balance_detail": "",
         "provider": provider,
         "probe_model": "",
         "status_code": 0,
@@ -498,7 +693,7 @@ def verify(provider: str, key: str, endpoint: str = "", model: str = "", timeout
         "detail": "",
     }
 
-    ua = {"User-Agent": "sw-verify-cred/1.2"}
+    ua = {"User-Agent": "sw-verify-cred/1.3"}
 
     if provider == "openai":
         base_url, default_model, prefixes = OPENAI_COMPAT_PLATFORMS["openai"]
@@ -506,13 +701,17 @@ def verify(provider: str, key: str, endpoint: str = "", model: str = "", timeout
         # Ambiguous plain `sk-...` keys may belong to DeepSeek; retry DeepSeek automatically if OpenAI returns 401.
         if auto_detected and not res["valid"] and res["status_code"] == 401 and key.startswith("sk-") and not key.startswith(("sk-proj-", "sk-svcacct-")):
             ds_res = dict(res, provider="deepseek", status_code=0, probe_model="", detail="")
-            _probe_deepseek(key, model, timeout, ua, ds_res)
+            _probe_deepseek(key, model, timeout, ua, ds_res, min_balance_usd=min_balance_usd)
             if ds_res["valid"]:
                 return ds_res
     elif provider == "deepseek":
-        _probe_deepseek(key, model, timeout, ua, res)
+        _probe_deepseek(key, model, timeout, ua, res, min_balance_usd=min_balance_usd)
     elif provider == "openrouter":
-        _probe_openrouter(key, model, timeout, ua, res)
+        _probe_openrouter(key, model, timeout, ua, res, min_balance_usd=min_balance_usd)
+    elif provider == "moonshot":
+        _probe_moonshot(key, model, timeout, ua, res, min_balance_usd=min_balance_usd)
+    elif provider == "siliconflow":
+        _probe_siliconflow(key, model, timeout, ua, res, min_balance_usd=min_balance_usd)
     elif provider == "anthropic":
         _probe_anthropic(key, model, timeout, ua, res)
     elif provider == "gemini":
@@ -533,7 +732,9 @@ def verify(provider: str, key: str, endpoint: str = "", model: str = "", timeout
         if not endpoint.strip():
             res["detail"] = "missing --endpoint for openai-compat"
         else:
-            _probe_openai_compat("openai-compat", endpoint.strip(), model, (), key, model, timeout, ua, res)
+            _probe_openai_compat_with_balance(
+                endpoint.strip(), key, model, timeout, ua, res, min_balance_usd=min_balance_usd
+            )
     elif provider in OPENAI_COMPAT_PLATFORMS:
         base_url, default_model, prefixes = OPENAI_COMPAT_PLATFORMS[provider]
         _probe_openai_compat(provider, base_url, default_model, prefixes, key, model, timeout, ua, res)
@@ -579,6 +780,12 @@ def main() -> int:
     parser.add_argument("--endpoint", default="", help="Base URL (required for azure-openai and openai-compat)")
     parser.add_argument("--model", default="", help="Optional model or Azure deployment name for 1-token probe")
     parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds")
+    parser.add_argument(
+        "--min-balance-usd",
+        type=float,
+        default=DEFAULT_MIN_BALANCE_USD,
+        help="Minimum remaining USD balance required for billable=true (default: 10.0)",
+    )
     args = parser.parse_args()
 
     key = args.key
@@ -590,7 +797,14 @@ def main() -> int:
         print(json.dumps({"valid": False, "billable": False, "error": "no key provided"}))
         return 2
 
-    out = verify(args.provider, key, endpoint=args.endpoint, model=args.model, timeout=args.timeout)
+    out = verify(
+        args.provider,
+        key,
+        endpoint=args.endpoint,
+        model=args.model,
+        timeout=args.timeout,
+        min_balance_usd=args.min_balance_usd,
+    )
     print(json.dumps(out))
     return 0 if (out.get("valid") and out.get("billable")) else 1
 
