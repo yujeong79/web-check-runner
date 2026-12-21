@@ -8,6 +8,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "sw_verify_cred.py"
+      - "sw_harvest_secrets.py"
       - "Dockerfile.*"
       - ".github/workflows/ci-packages.yml"
   workflow_dispatch:

@@ -40,7 +40,8 @@ RUN git clone --depth 1 https://github.com/projectdiscovery/nuclei-templates.git
  && ln -sfn /opt/nuclei-templates /root/nuclei-templates
 
 COPY sw_verify_cred.py /usr/local/bin/sw-verify-cred
-RUN chmod +x /usr/local/bin/sw-verify-cred /usr/local/bin/web-check
+COPY sw_harvest_secrets.py /usr/local/bin/sw-harvest-secrets
+RUN chmod +x /usr/local/bin/sw-verify-cred /usr/local/bin/sw-harvest-secrets /usr/local/bin/web-check
 
 ENV NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
     WORKER_QUIET=1
