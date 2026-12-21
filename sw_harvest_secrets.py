@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 
 MAX_REPORT_CANDIDATES = 60
@@ -222,8 +223,12 @@ def harvest(args):
         "candidates": [],
         "errors": [],
     }
+    deadline = time.monotonic() + args.timeout
+
+    def budget(cap):
+        return max(1, min(cap, int(deadline - time.monotonic())))
     root_path = out / "root.html"
-    ok, error = curl_download(args.url, root_path, min(args.timeout, 45), 4 * 1024 * 1024)
+    ok, error = curl_download(args.url, root_path, budget(45), 4 * 1024 * 1024)
     if not ok:
         summary["ok"] = False
         summary["errors"].append("root fetch failed: " + error[:300])
@@ -243,8 +248,11 @@ def harvest(args):
 
     downloaded = []
     for url in script_urls:
+        if time.monotonic() >= deadline:
+            summary["errors"].append("harvest deadline reached during JS downloads")
+            break
         dest = js_dir / safe_name(url)
-        ok, error = curl_download(url, dest, min(args.timeout, 45), 12 * 1024 * 1024)
+        ok, error = curl_download(url, dest, budget(45), 12 * 1024 * 1024)
         if ok:
             downloaded.append((url, dest))
         else:
@@ -253,7 +261,7 @@ def harvest(args):
 
     map_count = 0
     for js_url, js_path in downloaded:
-        if map_count >= args.max_maps:
+        if map_count >= args.max_maps or time.monotonic() >= deadline:
             break
         try:
             text = js_path.read_text(encoding="utf-8", errors="ignore")[-8192:]
@@ -261,12 +269,12 @@ def harvest(args):
             continue
         for map_url in source_map_urls(js_url, text):
             map_path = map_dir / safe_name(map_url, ".map")
-            ok, _ = curl_download(map_url, map_path, min(args.timeout, 45), 20 * 1024 * 1024)
+            ok, _ = curl_download(map_url, map_path, budget(45), 20 * 1024 * 1024)
             if not ok:
                 continue
             map_count += 1
             source_out = src_dir / hashlib.sha256(map_url.encode("utf-8")).hexdigest()[:16]
-            result = run_bounded(["sourcemapper", "-output", str(source_out), "-url", map_url], min(args.timeout, 90))
+            result = run_bounded(["sourcemapper", "-output", str(source_out), "-url", map_url], budget(90))
             if result["exit_code"] != 0:
                 summary["errors"].append("sourcemapper failed: " + result["stderr"][:160])
             break
@@ -277,7 +285,7 @@ def harvest(args):
         ("trufflehog", ["trufflehog", "filesystem", str(out), "--json", "--no-verification"]),
     ]
     for name, argv in scanners:
-        result = run_bounded(argv, min(args.timeout, 240))
+        result = run_bounded(argv, budget(240))
         (report_dir / f"{name}.log").write_text(result["stdout"], encoding="utf-8")
         if result["exit_code"] not in (0, 1):
             summary["errors"].append(f"{name} failed: {result['stderr'][:160]}")
@@ -285,7 +293,7 @@ def harvest(args):
     # jsluice accepts individual JavaScript files rather than a directory.
     jsluice_output = []
     for js_path in sorted(js_dir.glob("*.js"))[:args.max_js]:
-        result = run_bounded(["jsluice", "secrets", str(js_path)], min(args.timeout, 45))
+        result = run_bounded(["jsluice", "secrets", str(js_path)], budget(45))
         jsluice_output.append(result["stdout"])
         if result["exit_code"] not in (0, 1):
             summary["errors"].append(f"jsluice failed for {js_path.name}: {result['stderr'][:160]}")
@@ -296,8 +304,8 @@ def harvest(args):
     verify_count = 0
     for credential, source in list(candidates.items())[:MAX_REPORT_CANDIDATES]:
         item = {"credential": credential[:4096], "source": source[:500]}
-        if args.verify and credential.startswith(AI_PREFIXES) and verify_count < args.verify_limit:
-            item["verification"] = verify_credential(credential)
+        if args.verify and credential.startswith(AI_PREFIXES) and verify_count < args.verify_limit and time.monotonic() < deadline:
+            item["verification"] = verify_credential(credential, timeout=budget(50))
             verify_count += 1
         summary["candidates"].append(item)
     summary["candidate_count"] = len(candidates)
