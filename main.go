@@ -51,6 +51,7 @@ type WorkerConfig struct {
 	DefaultMaxBytes    int
 	TmpSweepInterval   time.Duration
 	TmpMaxAge          time.Duration
+	IntentTmpMaxAge    time.Duration
 	TmpHighWaterPct    float64
 	TmpLowWaterPct     float64
 	TmpRoot            string
@@ -131,6 +132,7 @@ func LoadConfig() WorkerConfig {
 		DefaultMaxBytes:    max(4096, envInt("MAX_RESULT_BYTES", 262144)),
 		TmpSweepInterval:   time.Duration(max(5, envInt("WORKER_TMP_SWEEP_INTERVAL_SEC", 30))) * time.Second,
 		TmpMaxAge:          time.Duration(max(30, envInt("WORKER_TMP_MAX_AGE_SEC", 120))) * time.Second,
+		IntentTmpMaxAge:    time.Duration(max(60, envInt("WORKER_INTENT_TMP_MAX_AGE_SEC", 1800))) * time.Second,
 		TmpHighWaterPct:    envFloat("WORKER_TMP_HIGH_WATER_PCT", 70),
 		TmpLowWaterPct:     envFloat("WORKER_TMP_LOW_WATER_PCT", 45),
 		TmpRoot:            envStr("WORKER_TMP_ROOT", "/tmp"),
@@ -143,20 +145,23 @@ type JobPayload struct {
 	Files          map[string]string `json:"files"`
 	Item           any               `json:"item"`
 	ItemIdx        any               `json:"itemIdx"`
+	IntentID       string            `json:"intentId,omitempty"`
 	TimeoutSec     int               `json:"timeoutSec"`
 	MaxResultBytes int               `json:"maxResultBytes"`
 }
 
 type JobResult struct {
-	OK          bool   `json:"ok"`
-	ExitCode    *int   `json:"exitCode,omitempty"`
-	TimedOut    bool   `json:"timedOut"`
-	Output      string `json:"output"`
-	OutputBytes *int   `json:"outputBytes,omitempty"`
-	Truncated   bool   `json:"truncated"`
-	Status      string `json:"status,omitempty"`
-	Error       string `json:"error,omitempty"`
-	Retryable   bool   `json:"retryable,omitempty"`
+	OK              bool   `json:"ok"`
+	ExitCode        *int   `json:"exitCode,omitempty"`
+	TimedOut        bool   `json:"timedOut"`
+	Output          string `json:"output"`
+	OutputBytes     *int   `json:"outputBytes,omitempty"`
+	Truncated       bool   `json:"truncated"`
+	WorkspaceDir    string `json:"workspaceDir,omitempty"`
+	WorkspaceReused bool   `json:"workspaceReused,omitempty"`
+	Status          string `json:"status,omitempty"`
+	Error           string `json:"error,omitempty"`
+	Retryable       bool   `json:"retryable,omitempty"`
 }
 
 type wsInboundMsg struct {
@@ -184,8 +189,9 @@ type Worker struct {
 	draining       bool
 	drainingSent   bool
 	lastActivity   time.Time
-	activeJobDirs  map[string]struct{}
-	activeJobPGIDs map[int]struct{}
+	activeJobDirs    map[string]struct{}
+	activeIntentDirs map[string]int
+	activeJobPGIDs   map[int]struct{}
 
 	connMu  sync.Mutex
 	curConn *wsSession
@@ -310,6 +316,9 @@ func NewWorker(cfg WorkerConfig) *Worker {
 	if cfg.TmpMaxAge <= 0 {
 		cfg.TmpMaxAge = 120 * time.Second
 	}
+	if cfg.IntentTmpMaxAge <= 0 {
+		cfg.IntentTmpMaxAge = 1800 * time.Second
+	}
 	if cfg.TmpHighWaterPct <= 0 {
 		cfg.TmpHighWaterPct = 70
 	}
@@ -325,8 +334,9 @@ func NewWorker(cfg WorkerConfig) *Worker {
 		startedAt:      now,
 		stopCh:         make(chan struct{}),
 		lastActivity:   now,
-		activeJobDirs:  make(map[string]struct{}),
-		activeJobPGIDs: make(map[int]struct{}),
+		activeJobDirs:    make(map[string]struct{}),
+		activeIntentDirs: make(map[string]int),
+		activeJobPGIDs:   make(map[int]struct{}),
 	}
 }
 
@@ -495,9 +505,14 @@ func (w *Worker) sweepTmpOnce() {
 		return
 	}
 	w.stateMu.Lock()
-	active := make(map[string]struct{}, len(w.activeJobDirs))
+	active := make(map[string]struct{}, len(w.activeJobDirs)+len(w.activeIntentDirs))
 	for d := range w.activeJobDirs {
 		active[filepath.Base(d)] = struct{}{}
+	}
+	for d, cnt := range w.activeIntentDirs {
+		if cnt > 0 {
+			active[filepath.Base(d)] = struct{}{}
+		}
 	}
 	w.stateMu.Unlock()
 
@@ -520,7 +535,11 @@ func (w *Worker) sweepTmpOnce() {
 			continue
 		}
 		full := filepath.Join(w.cfg.TmpRoot, name)
-		if now.Sub(info.ModTime()) >= w.cfg.TmpMaxAge {
+		maxAge := w.cfg.TmpMaxAge
+		if strings.HasPrefix(name, "intent-") {
+			maxAge = w.cfg.IntentTmpMaxAge
+		}
+		if now.Sub(info.ModTime()) >= maxAge {
 			_ = os.RemoveAll(full)
 			continue
 		}
@@ -684,6 +703,23 @@ func sanitizeEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
+func sanitizeIntentID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	if strings.Contains(s, "..") {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return ""
+		}
+	}
+	return s
+}
+
 func (w *Worker) RunJob(payload JobPayload) JobResult {
 	if strings.TrimSpace(payload.Script) == "" {
 		return JobResult{OK: false, Status: "bad_request", Error: "Missing required field: script"}
@@ -745,17 +781,52 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 		return JobResult{OK: false, Error: "write script failed: " + err.Error()}
 	}
 
+	workDir := jobDir
+	intentDir := ""
+	workspaceReused := false
+	if safeIntent := sanitizeIntentID(payload.IntentID); safeIntent != "" {
+		candDir := filepath.Join(w.cfg.TmpRoot, "intent-"+safeIntent)
+		w.stateMu.Lock()
+		if st, statErr := os.Stat(candDir); statErr == nil && st.IsDir() {
+			workspaceReused = true
+		}
+		if mkErr := os.MkdirAll(candDir, 0o755); mkErr == nil {
+			now := time.Now()
+			_ = os.Chtimes(candDir, now, now)
+			w.activeIntentDirs[candDir]++
+			intentDir = candDir
+			workDir = candDir
+		}
+		w.stateMu.Unlock()
+		if intentDir != "" {
+			defer func(dir string) {
+				now := time.Now()
+				_ = os.Chtimes(dir, now, now)
+				w.stateMu.Lock()
+				if w.activeIntentDirs[dir] <= 1 {
+					delete(w.activeIntentDirs, dir)
+				} else {
+					w.activeIntentDirs[dir]--
+				}
+				w.stateMu.Unlock()
+			}(intentDir)
+		}
+	}
+
 	overrides := map[string]string{
-		"WORK_DIR":         jobDir,
-		"INPUT_DIR":        inDir,
-		"HOME":             homeDir,
-		"XDG_CACHE_HOME":   filepath.Join(homeDir, ".cache"),
-		"XDG_CONFIG_HOME":  filepath.Join(homeDir, ".config"),
-		"TMPDIR":           tmpDir,
-		"TEMP":             tmpDir,
-		"TMP":              tmpDir,
+		"WORK_DIR":          workDir,
+		"INPUT_DIR":         inDir,
+		"HOME":              homeDir,
+		"XDG_CACHE_HOME":    filepath.Join(homeDir, ".cache"),
+		"XDG_CONFIG_HOME":   filepath.Join(homeDir, ".config"),
+		"TMPDIR":            tmpDir,
+		"TEMP":              tmpDir,
+		"TMP":               tmpDir,
 		"SOFT_DEADLINE_SEC": strconv.Itoa(effTimeout),
 		"ITEM_TIMEOUT_SEC":  strconv.Itoa(effTimeout),
+	}
+	if intentDir != "" {
+		overrides["INTENT_DIR"] = intentDir
 	}
 	for k, v := range w.proxyEnvOverrides() {
 		overrides[k] = v
@@ -773,7 +844,7 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 	}
 
 	cmd := exec.Command("bash", args...)
-	cmd.Dir = jobDir
+	cmd.Dir = workDir
 	cmd.Env = sanitizeEnv(os.Environ(), overrides)
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -853,12 +924,14 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 
 	text, rawLen, truncated := buf.Finalize(maxResultBytes)
 	return JobResult{
-		OK:          exitCode == 0 && !timedOut,
-		ExitCode:    &exitCode,
-		TimedOut:    timedOut,
-		Output:      text,
-		OutputBytes: &rawLen,
-		Truncated:   truncated,
+		OK:              exitCode == 0 && !timedOut,
+		ExitCode:        &exitCode,
+		TimedOut:        timedOut,
+		Output:          text,
+		OutputBytes:     &rawLen,
+		Truncated:       truncated,
+		WorkspaceDir:    intentDir,
+		WorkspaceReused: workspaceReused,
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -213,5 +215,81 @@ func TestReverseWSFullLifecycle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker did not exit after shutdown")
+	}
+}
+
+func TestRunJobIntentWorkspaceReuseAndSanitization(t *testing.T) {
+	tmpRoot := t.TempDir()
+	w := NewWorker(WorkerConfig{
+		MaxConcurrency:    4,
+		DefaultTimeoutSec: 30,
+		DefaultMaxBytes:   65536,
+		TmpRoot:           tmpRoot,
+		TmpMaxAge:         2 * time.Second,
+		IntentTmpMaxAge:   30 * time.Minute,
+		Persistent:        true,
+		Quiet:             true,
+	})
+
+	// First call: fresh intent dir
+	res1 := w.RunJob(JobPayload{
+		IntentID: "intent-42_test",
+		Script:   `pwd; echo "INTENT_DIR=$INTENT_DIR"; echo "WORK_DIR=$WORK_DIR"; echo "cached-token" > state.txt`,
+	})
+	if !res1.OK {
+		t.Fatalf("expected first call ok, got %+v", res1)
+	}
+	wantDir := filepath.Join(tmpRoot, "intent-intent-42_test")
+	if res1.WorkspaceDir != wantDir || res1.WorkspaceReused {
+		t.Fatalf("expected fresh workspace %q reused=false, got dir=%q reused=%v", wantDir, res1.WorkspaceDir, res1.WorkspaceReused)
+	}
+	if !strings.Contains(res1.Output, "INTENT_DIR="+wantDir) || !strings.Contains(res1.Output, "WORK_DIR="+wantDir) {
+		t.Fatalf("expected env vars pointing to intent dir, got: %q", res1.Output)
+	}
+
+	// Second call: reuses same intent dir and sees state.txt
+	res2 := w.RunJob(JobPayload{
+		IntentID: "intent-42_test",
+		Script:   `cat state.txt`,
+	})
+	if !res2.OK || !res2.WorkspaceReused || res2.WorkspaceDir != wantDir {
+		t.Fatalf("expected reused workspace %q, got %+v", wantDir, res2)
+	}
+	if strings.TrimSpace(res2.Output) != "cached-token" {
+		t.Fatalf("expected cached-token, got %q", res2.Output)
+	}
+
+	// Traversal / invalid intent IDs must fall back to stateless isolated jobDir
+	for _, bad := range []string{"../escape", "a/b", "bad space", strings.Repeat("a", 65)} {
+		resBad := w.RunJob(JobPayload{
+			IntentID: bad,
+			Script:   `echo "INTENT_DIR=${INTENT_DIR:-}"`,
+		})
+		if !resBad.OK || resBad.WorkspaceDir != "" || resBad.WorkspaceReused {
+			t.Fatalf("expected invalid intentId %q to be ignored, got %+v", bad, resBad)
+		}
+	}
+
+	// Sweeper preserves intent-* older than TmpMaxAge (2s) but younger than IntentTmpMaxAge (30m)
+	oldScratch := filepath.Join(tmpRoot, "scratch-old")
+	_ = os.WriteFile(oldScratch, []byte("old"), 0o644)
+	past := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(oldScratch, past, past)
+	_ = os.Chtimes(wantDir, past, past)
+
+	w.sweepTmpOnce()
+	if _, err := os.Stat(oldScratch); !os.IsNotExist(err) {
+		t.Fatalf("expected old scratch file to be swept")
+	}
+	if _, err := os.Stat(wantDir); err != nil {
+		t.Fatalf("expected intent dir to survive 5m age (< 30m IntentTmpMaxAge): %v", err)
+	}
+
+	// Sweeper removes intent-* older than IntentTmpMaxAge
+	veryOld := time.Now().Add(-45 * time.Minute)
+	_ = os.Chtimes(wantDir, veryOld, veryOld)
+	w.sweepTmpOnce()
+	if _, err := os.Stat(wantDir); !os.IsNotExist(err) {
+		t.Fatalf("expected 45m old intent dir to be swept")
 	}
 }
