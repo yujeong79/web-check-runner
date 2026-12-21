@@ -49,6 +49,7 @@ type WorkerConfig struct {
 	Quiet              bool
 	DefaultTimeoutSec  int
 	DefaultMaxBytes    int
+	MaxSpoolBytes      int64
 	TmpSweepInterval   time.Duration
 	TmpMaxAge          time.Duration
 	IntentTmpMaxAge    time.Duration
@@ -130,6 +131,7 @@ func LoadConfig() WorkerConfig {
 		Quiet:              envBool("WORKER_QUIET", true),
 		DefaultTimeoutSec:  max(5, envInt("ITEM_TIMEOUT_SEC", 180)),
 		DefaultMaxBytes:    max(4096, envInt("MAX_RESULT_BYTES", 262144)),
+		MaxSpoolBytes:      int64(max(1048576, envInt("WORKER_MAX_SPOOL_BYTES", 104857600))),
 		TmpSweepInterval:   time.Duration(max(5, envInt("WORKER_TMP_SWEEP_INTERVAL_SEC", 30))) * time.Second,
 		TmpMaxAge:          time.Duration(max(30, envInt("WORKER_TMP_MAX_AGE_SEC", 120))) * time.Second,
 		IntentTmpMaxAge:    time.Duration(max(60, envInt("WORKER_INTENT_TMP_MAX_AGE_SEC", 1800))) * time.Second,
@@ -143,6 +145,7 @@ func LoadConfig() WorkerConfig {
 type JobPayload struct {
 	Script         string            `json:"script"`
 	Files          map[string]string `json:"files"`
+	Env            map[string]string `json:"env,omitempty"`
 	Item           any               `json:"item"`
 	ItemIdx        any               `json:"itemIdx"`
 	IntentID       string            `json:"intentId,omitempty"`
@@ -150,18 +153,25 @@ type JobPayload struct {
 	MaxResultBytes int               `json:"maxResultBytes"`
 }
 
+type WorkspaceFile struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
 type JobResult struct {
-	OK              bool   `json:"ok"`
-	ExitCode        *int   `json:"exitCode,omitempty"`
-	TimedOut        bool   `json:"timedOut"`
-	Output          string `json:"output"`
-	OutputBytes     *int   `json:"outputBytes,omitempty"`
-	Truncated       bool   `json:"truncated"`
-	WorkspaceDir    string `json:"workspaceDir,omitempty"`
-	WorkspaceReused bool   `json:"workspaceReused,omitempty"`
-	Status          string `json:"status,omitempty"`
-	Error           string `json:"error,omitempty"`
-	Retryable       bool   `json:"retryable,omitempty"`
+	OK              bool            `json:"ok"`
+	ExitCode        *int            `json:"exitCode,omitempty"`
+	TimedOut        bool            `json:"timedOut"`
+	Output          string          `json:"output"`
+	OutputBytes     *int            `json:"outputBytes,omitempty"`
+	Truncated       bool            `json:"truncated"`
+	OutputFile      string          `json:"outputFile,omitempty"`
+	WorkspaceDir    string          `json:"workspaceDir,omitempty"`
+	WorkspaceReused bool            `json:"workspaceReused,omitempty"`
+	WorkspaceFiles  []WorkspaceFile `json:"workspaceFiles,omitempty"`
+	Status          string          `json:"status,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Retryable       bool            `json:"retryable,omitempty"`
 }
 
 type wsInboundMsg struct {
@@ -720,6 +730,167 @@ func sanitizeIntentID(raw string) string {
 	return s
 }
 
+func isAllowedJobEnvKey(k string) bool {
+	if k == "" || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	u := strings.ToUpper(k)
+	if strings.HasPrefix(u, "WORKER_") || strings.HasPrefix(u, "MODAL_") || strings.HasPrefix(u, "ACTIONS_") || strings.HasPrefix(u, "LD_") {
+		return false
+	}
+	switch u {
+	case "PATH", "HOME", "WORK_DIR", "INTENT_DIR", "INPUT_DIR", "TMPDIR", "TEMP", "TMP",
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GITHUB_TOKEN", "GH_TOKEN":
+		return false
+	}
+	return true
+}
+
+type spoolingWriter struct {
+	preview        *CappedBuffer
+	intentDir      string
+	spillThreshold int
+	maxSpoolBytes  int64
+	preBuf         bytes.Buffer
+	file           *os.File
+	fileName       string
+	spooled        int64
+	spoolFailed    bool
+}
+
+func newSpoolingWriter(captureLimit int, intentDir string, spillThreshold int, maxSpoolBytes int64) *spoolingWriter {
+	return &spoolingWriter{
+		preview:        NewCappedBuffer(captureLimit),
+		intentDir:      intentDir,
+		spillThreshold: spillThreshold,
+		maxSpoolBytes:  maxSpoolBytes,
+	}
+}
+
+func openNextOutputFile(intentDir string) (*os.File, string, error) {
+	for seq := 1; seq <= 10000; seq++ {
+		name := fmt.Sprintf("_out_%d.txt", seq)
+		path := filepath.Join(intentDir, name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			return f, name, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("too many _out_*.txt files in %s", intentDir)
+}
+
+func (s *spoolingWriter) Write(p []byte) (int, error) {
+	_, _ = s.preview.Write(p)
+	if s.intentDir == "" || s.spillThreshold <= 0 || s.maxSpoolBytes <= 0 || s.spoolFailed {
+		return len(p), nil
+	}
+	if s.file == nil {
+		if s.preBuf.Len()+len(p) <= s.spillThreshold {
+			_, _ = s.preBuf.Write(p)
+			return len(p), nil
+		}
+		f, name, err := openNextOutputFile(s.intentDir)
+		if err != nil {
+			s.spoolFailed = true
+			s.preBuf.Reset()
+			return len(p), nil
+		}
+		s.file = f
+		s.fileName = name
+		if s.preBuf.Len() > 0 {
+			pre := s.preBuf.Bytes()
+			if int64(len(pre)) > s.maxSpoolBytes {
+				pre = pre[:s.maxSpoolBytes]
+			}
+			n, werr := s.file.Write(pre)
+			s.spooled += int64(n)
+			s.preBuf.Reset()
+			if werr != nil {
+				s.spoolFailed = true
+				return len(p), nil
+			}
+		}
+	}
+	if s.file != nil && s.spooled < s.maxSpoolBytes {
+		rem := s.maxSpoolBytes - s.spooled
+		chunk := p
+		if int64(len(chunk)) > rem {
+			chunk = chunk[:rem]
+		}
+		n, werr := s.file.Write(chunk)
+		s.spooled += int64(n)
+		if werr != nil {
+			s.spoolFailed = true
+		}
+	}
+	return len(p), nil
+}
+
+func (s *spoolingWriter) Close() string {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	return s.fileName
+}
+
+func listWorkspaceFiles(dir string, limit int) []WorkspaceFile {
+	if dir == "" || limit <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type fileEntry struct {
+		name  string
+		bytes int64
+		mtime time.Time
+	}
+	var found []fileEntry
+	for _, e := range entries {
+		name := e.Name()
+		if name == "" || strings.HasPrefix(name, ".") || e.IsDir() {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		found = append(found, fileEntry{
+			name:  name,
+			bytes: info.Size(),
+			mtime: info.ModTime(),
+		})
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if !found[i].mtime.Equal(found[j].mtime) {
+			return found[i].mtime.After(found[j].mtime)
+		}
+		return found[i].name < found[j].name
+	})
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	out := make([]WorkspaceFile, len(found))
+	for i, f := range found {
+		out[i] = WorkspaceFile{Name: f.name, Bytes: f.bytes}
+	}
+	return out
+}
+
 func (w *Worker) RunJob(payload JobPayload) JobResult {
 	if strings.TrimSpace(payload.Script) == "" {
 		return JobResult{OK: false, Status: "bad_request", Error: "Missing required field: script"}
@@ -813,18 +984,22 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 		}
 	}
 
-	overrides := map[string]string{
-		"WORK_DIR":          workDir,
-		"INPUT_DIR":         inDir,
-		"HOME":              homeDir,
-		"XDG_CACHE_HOME":    filepath.Join(homeDir, ".cache"),
-		"XDG_CONFIG_HOME":   filepath.Join(homeDir, ".config"),
-		"TMPDIR":            tmpDir,
-		"TEMP":              tmpDir,
-		"TMP":               tmpDir,
-		"SOFT_DEADLINE_SEC": strconv.Itoa(effTimeout),
-		"ITEM_TIMEOUT_SEC":  strconv.Itoa(effTimeout),
+	overrides := map[string]string{}
+	for k, v := range payload.Env {
+		if isAllowedJobEnvKey(k) {
+			overrides[k] = v
+		}
 	}
+	overrides["WORK_DIR"] = workDir
+	overrides["INPUT_DIR"] = inDir
+	overrides["HOME"] = homeDir
+	overrides["XDG_CACHE_HOME"] = filepath.Join(homeDir, ".cache")
+	overrides["XDG_CONFIG_HOME"] = filepath.Join(homeDir, ".config")
+	overrides["TMPDIR"] = tmpDir
+	overrides["TEMP"] = tmpDir
+	overrides["TMP"] = tmpDir
+	overrides["SOFT_DEADLINE_SEC"] = strconv.Itoa(effTimeout)
+	overrides["ITEM_TIMEOUT_SEC"] = strconv.Itoa(effTimeout)
 	if intentDir != "" {
 		overrides["INTENT_DIR"] = intentDir
 	}
@@ -869,12 +1044,16 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 	w.stateMu.Unlock()
 
 	captureLimit := max(maxResultBytes*2, 524288)
-	buf := NewCappedBuffer(captureLimit)
+	maxSpool := w.cfg.MaxSpoolBytes
+	if maxSpool <= 0 {
+		maxSpool = 104857600
+	}
+	spool := newSpoolingWriter(captureLimit, intentDir, maxResultBytes, maxSpool)
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
 		defer pr.Close()
-		_, _ = io.Copy(buf, pr)
+		_, _ = io.Copy(spool, pr)
 	}()
 
 	waitCh := make(chan error, 1)
@@ -922,7 +1101,12 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 		}
 	}
 
-	text, rawLen, truncated := buf.Finalize(maxResultBytes)
+	outputFile := spool.Close()
+	text, rawLen, truncated := spool.preview.Finalize(maxResultBytes)
+	var wsFiles []WorkspaceFile
+	if intentDir != "" {
+		wsFiles = listWorkspaceFiles(intentDir, 5)
+	}
 	return JobResult{
 		OK:              exitCode == 0 && !timedOut,
 		ExitCode:        &exitCode,
@@ -930,8 +1114,10 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 		Output:          text,
 		OutputBytes:     &rawLen,
 		Truncated:       truncated,
+		OutputFile:      outputFile,
 		WorkspaceDir:    intentDir,
 		WorkspaceReused: workspaceReused,
+		WorkspaceFiles:  wsFiles,
 	}
 }
 

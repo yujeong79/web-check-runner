@@ -293,3 +293,69 @@ func TestRunJobIntentWorkspaceReuseAndSanitization(t *testing.T) {
 		t.Fatalf("expected 45m old intent dir to be swept")
 	}
 }
+
+func TestRunJobOutputSpoolingWorkspaceFilesAndEnv(t *testing.T) {
+	tmpRoot := t.TempDir()
+	w := NewWorker(WorkerConfig{
+		MaxConcurrency:    4,
+		DefaultTimeoutSec: 30,
+		DefaultMaxBytes:   4096,
+		MaxSpoolBytes:     1048576,
+		TmpRoot:           tmpRoot,
+		TmpMaxAge:         2 * time.Second,
+		IntentTmpMaxAge:   30 * time.Minute,
+		Persistent:        true,
+		Quiet:             true,
+	})
+
+	// 1. Small output: no _out_*.txt created, OOB env injected, reserved env blocked
+	resSmall := w.RunJob(JobPayload{
+		IntentID:       "spool-1",
+		MaxResultBytes: 4096,
+		Env: map[string]string{
+			"OOB_DOMAIN":   "w-abc.oob.test",
+			"OOB_URL":      "https://w-abc.oob.test",
+			"WORKER_TOKEN": "should-be-blocked",
+			"PATH":         "/bad/path",
+		},
+		Script: `echo "OOB=$OOB_URL DOMAIN=$OOB_DOMAIN WT=${WORKER_TOKEN:-}"`,
+	})
+	if !resSmall.OK {
+		t.Fatalf("expected small job ok, got %+v", resSmall)
+	}
+	if resSmall.OutputFile != "" || resSmall.Truncated {
+		t.Fatalf("expected no spool file for small output, got file=%q truncated=%v", resSmall.OutputFile, resSmall.Truncated)
+	}
+	if !strings.Contains(resSmall.Output, "OOB=https://w-abc.oob.test DOMAIN=w-abc.oob.test WT=") {
+		t.Fatalf("unexpected env output: %q", resSmall.Output)
+	}
+	if len(resSmall.WorkspaceFiles) != 0 {
+		t.Fatalf("expected empty workspaceFiles when dir has no files, got %+v", resSmall.WorkspaceFiles)
+	}
+
+	// 2. Large output (> 4096 bytes): auto-spooled to _out_1.txt with full content preserved on disk
+	resBig := w.RunJob(JobPayload{
+		IntentID:       "spool-1",
+		MaxResultBytes: 4096,
+		Script:         `python3 -c 'print("A"*5000 + "MIDDLE_MARKER" + "B"*5000)'`,
+	})
+	if !resBig.OK || !resBig.Truncated {
+		t.Fatalf("expected truncated big job ok, got ok=%v truncated=%v", resBig.OK, resBig.Truncated)
+	}
+	if resBig.OutputFile != "_out_1.txt" {
+		t.Fatalf("expected outputFile=_out_1.txt, got %q", resBig.OutputFile)
+	}
+	if len(resBig.WorkspaceFiles) != 1 || resBig.WorkspaceFiles[0].Name != "_out_1.txt" || resBig.WorkspaceFiles[0].Bytes < 10000 {
+		t.Fatalf("unexpected workspaceFiles: %+v", resBig.WorkspaceFiles)
+	}
+
+	// 3. Follow-up turn reads MIDDLE_MARKER directly from _out_1.txt without re-fetching
+	resRead := w.RunJob(JobPayload{
+		IntentID:       "spool-1",
+		MaxResultBytes: 4096,
+		Script:         `grep -o MIDDLE_MARKER _out_1.txt`,
+	})
+	if !resRead.OK || strings.TrimSpace(resRead.Output) != "MIDDLE_MARKER" {
+		t.Fatalf("expected MIDDLE_MARKER from _out_1.txt, got %+v", resRead)
+	}
+}
