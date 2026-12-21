@@ -190,6 +190,35 @@ class TestSwVerifyCredBalanceGate(unittest.TestCase):
         self.assertIsNone(out["balance_usd"])
         self.assertEqual(len(calls), 3)
 
+    def test_user_agent_is_randomized_and_non_ioc(self):
+        seen_uas = set()
+        for _ in range(30):
+            call_uas = []
+
+            def fake_http(url, headers, method="GET", payload=None, timeout=15):
+                ua = headers.get("User-Agent", "")
+                call_uas.append(ua)
+                if url.endswith("/user/balance"):
+                    return 200, {
+                        "is_available": True,
+                        "balance_infos": [{"currency": "USD", "total_balance": "20.0"}],
+                    }, {}
+                if url.endswith("/chat/completions"):
+                    return 200, {"choices": [{"message": {"content": "ok"}}]}, {}
+                raise AssertionError(f"unexpected call: {url}")
+
+            with patch.object(svc, "http_json", side_effect=fake_http):
+                out = svc.verify("deepseek", "sk-1234567890abcdef")
+
+            self.assertTrue(out["valid"])
+            self.assertEqual(len(call_uas), 2)
+            self.assertEqual(call_uas[0], call_uas[1])
+            self.assertIn(call_uas[0], svc.USER_AGENTS)
+            self.assertNotIn("sw-verify-cred", call_uas[0].lower())
+            seen_uas.add(call_uas[0])
+
+        self.assertGreater(len(seen_uas), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

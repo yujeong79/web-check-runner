@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import sys
 import urllib.error
 import urllib.parse
@@ -26,6 +27,33 @@ import urllib.request
 
 DEFAULT_MIN_BALANCE_USD = 10.0
 CNY_PER_USD = 7.2
+
+USER_AGENTS = (
+    "python-httpx/0.27.2",
+    "python-httpx/0.28.1",
+    "python-requests/2.31.0",
+    "python-requests/2.32.3",
+    "Python/3.11 aiohttp/3.10.11",
+    "Python/3.12 aiohttp/3.11.11",
+    "axios/1.7.7",
+    "axios/1.7.9",
+    "undici",
+    "Go-http-client/1.1",
+    "Go-http-client/2.0",
+    "curl/8.7.1",
+    "curl/8.9.1",
+    "curl/8.10.1",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+)
+
+
+def random_user_agent() -> str:
+    return random.choice(USER_AGENTS)
 
 
 PROVIDERS = [
@@ -117,6 +145,7 @@ def detect_provider(key: str) -> str:
 
 def http_json(url: str, headers: dict, method: str = "GET", payload: dict | None = None, timeout: int = 15):
     req_headers = dict(headers)
+    req_headers.setdefault("User-Agent", random_user_agent())
     body = None
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
@@ -693,7 +722,7 @@ def verify(
         "detail": "",
     }
 
-    ua = {"User-Agent": "sw-verify-cred/1.3"}
+    ua = {"User-Agent": random_user_agent()}
 
     if provider == "openai":
         base_url, default_model, prefixes = OPENAI_COMPAT_PLATFORMS["openai"]
