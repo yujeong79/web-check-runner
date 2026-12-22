@@ -25,6 +25,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    from curl_cffi import requests as _cffi_requests
+except ImportError:
+    _cffi_requests = None
+
 DEFAULT_MIN_BALANCE_USD = 10.0
 CNY_PER_USD = 7.2
 
@@ -145,11 +150,33 @@ def detect_provider(key: str) -> str:
 
 def http_json(url: str, headers: dict, method: str = "GET", payload: dict | None = None, timeout: int = 15):
     req_headers = dict(headers)
-    req_headers.setdefault("User-Agent", random_user_agent())
     body = None
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json")
+
+    if _cffi_requests is not None:
+        try:
+            resp = _cffi_requests.request(
+                method=method,
+                url=url,
+                headers=req_headers or None,
+                data=body,
+                timeout=timeout,
+                impersonate="chrome",
+                allow_redirects=True,
+            )
+            raw = (resp.content or b"")[:65536].decode("utf-8", errors="replace")
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {"raw": raw[:300]}
+            return int(resp.status_code), data, resp_headers
+        except Exception as e:
+            return 0, {"error": str(e)}, {}
+
+    req_headers.setdefault("User-Agent", random_user_agent())
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

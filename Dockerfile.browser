@@ -22,22 +22,22 @@ RUN set -eu; \
       *) GOARCH=amd64; GLARCH=x64; CIARCH=x86_64 ;; \
     esac; \
     mkdir -p /tmp/dl; cd /tmp/dl; \
-    /usr/bin/curl -fsSL "https://github.com/projectdiscovery/httpx/releases/download/v1.13.1/httpx_1.13.1_linux_${GOARCH}.zip" -o httpx.zip && unzip -oq httpx.zip httpx -d /usr/local/bin; \
     /usr/bin/curl -fsSL "https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_${GOARCH}.zip" -o subfinder.zip && unzip -oq subfinder.zip subfinder -d /usr/local/bin; \
     /usr/bin/curl -fsSL "https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_${GOARCH}.tar.gz" | tar -xz -C /usr/local/bin trufflehog; \
     /usr/bin/curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${GLARCH}.tar.gz" | tar -xz -C /usr/local/bin gitleaks; \
     /usr/bin/curl -fsSL "https://github.com/lc/gau/releases/download/v2.2.4/gau_2.2.4_linux_${GOARCH}.tar.gz" | tar -xz -C /usr/local/bin gau; \
     /usr/bin/curl -fsSL "https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_${CIARCH}.tar.gz" | tar -xz -C /usr/local/bin crane; \
     /usr/bin/curl -fsSL "https://github.com/lexiforest/curl-impersonate/releases/download/v2.4.2/curl-impersonate-v2.4.2.${CIARCH}-linux-musl.tar.gz" | tar -xz -C /usr/local/bin curl-impersonate; \
-    chmod +x /usr/local/bin/httpx /usr/local/bin/subfinder /usr/local/bin/trufflehog /usr/local/bin/gitleaks /usr/local/bin/gau /usr/local/bin/crane /usr/local/bin/curl-impersonate; \
+    chmod +x /usr/local/bin/subfinder /usr/local/bin/trufflehog /usr/local/bin/gitleaks /usr/local/bin/gau /usr/local/bin/crane /usr/local/bin/curl-impersonate; \
     rm -rf /tmp/dl
 
 COPY --from=gobuild /out/web-check /out/jsluice /out/sourcemapper /usr/local/bin/
 
 COPY curl_wrapper.sh /usr/local/bin/curl
+COPY sw_probe.py /usr/local/bin/sw-probe
 COPY sw_verify_cred.py /usr/local/bin/sw-verify-cred
 COPY sw_harvest_secrets.py /usr/local/bin/sw-harvest-secrets
-RUN chmod +x /usr/local/bin/curl /usr/local/bin/sw-verify-cred /usr/local/bin/sw-harvest-secrets /usr/local/bin/web-check
+RUN chmod +x /usr/local/bin/curl /usr/local/bin/sw-probe /usr/local/bin/sw-verify-cred /usr/local/bin/sw-harvest-secrets /usr/local/bin/web-check
 
 ENV WORKER_QUIET=1
 
