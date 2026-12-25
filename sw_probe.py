@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """sw-probe: Lightweight batch HTTP/HTTPS prober with Chrome TLS/H2 fingerprint.
 
-Replaces Go `httpx` in ScopeWeaver workers so bulk liveness, status-code, title,
+Replaces Go `httpx` in sw-lite workers so bulk liveness, status-code, title,
 and header probing uses `curl_cffi` Chrome impersonation (avoiding Go TLS WAF
 blocks) while respecting HTTP_PROXY/HTTPS_PROXY/ALL_PROXY automatically.
 """

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import urllib.request
 
 MAX_REPORT_CANDIDATES = 60
 MAX_SCAN_FILES = 350
@@ -194,6 +195,26 @@ def parse_scanner_credentials(root):
     return found
 
 
+def verify_credentials_batch(items, timeout=90):
+    """Submit candidate credentials in a single batch to SW_VERIFY_URL/v1/verify/batch so
+    cred-verifier centrally enforces dedup, jitter, sticky exit routing, and 401 circuit breaking."""
+    verify_url = os.environ.get("SW_VERIFY_URL", "").strip()
+    if not verify_url or not items:
+        return None
+    url = verify_url.rstrip("/") + "/v1/verify/batch"
+    body = json.dumps({"items": items}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=max(timeout, 30)) as resp:
+            parsed = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+                return parsed["results"]
+    except Exception:
+        return None
+    return None
+
+
 def verify_credential(credential, timeout=50):
     result = run_bounded(["sw-verify-cred", "--provider", "auto"], timeout, input_text=credential)
     try:
@@ -301,12 +322,43 @@ def harvest(args):
 
     candidates = extract_credentials(out)
     candidates.update({key: value for key, value in parse_scanner_credentials(report_dir).items() if key not in candidates})
+    cand_slice = list(candidates.items())[:MAX_REPORT_CANDIDATES]
+
+    verify_url = os.environ.get("SW_VERIFY_URL", "").strip()
+    verify_indices = []
+    batch_items = []
+    if args.verify:
+        for idx, (credential, source) in enumerate(cand_slice):
+            if credential.startswith(AI_PREFIXES) and len(verify_indices) < args.verify_limit:
+                verify_indices.append(idx)
+                batch_items.append({
+                    "provider": "auto",
+                    "credential": credential[:4096],
+                    "source_url": f"{args.url}#{source[:200]}",
+                })
+
+    batch_results = None
+    if verify_url and batch_items and time.monotonic() < deadline:
+        batch_results = verify_credentials_batch(batch_items, timeout=budget(120))
+
+    verify_map = {}
     verify_count = 0
-    for credential, source in list(candidates.items())[:MAX_REPORT_CANDIDATES]:
-        item = {"credential": credential[:4096], "source": source[:500]}
-        if args.verify and credential.startswith(AI_PREFIXES) and verify_count < args.verify_limit and time.monotonic() < deadline:
-            item["verification"] = verify_credential(credential, timeout=budget(50))
+    if batch_results is not None and len(batch_results) == len(verify_indices):
+        for idx, res in zip(verify_indices, batch_results):
+            verify_map[idx] = res
+        verify_count = len(batch_results)
+    elif args.verify:
+        for idx in verify_indices:
+            if time.monotonic() >= deadline:
+                break
+            credential, _ = cand_slice[idx]
+            verify_map[idx] = verify_credential(credential, timeout=budget(50))
             verify_count += 1
+
+    for idx, (credential, source) in enumerate(cand_slice):
+        item = {"credential": credential[:4096], "source": source[:500]}
+        if idx in verify_map:
+            item["verification"] = verify_map[idx]
         summary["candidates"].append(item)
     summary["candidate_count"] = len(candidates)
     summary["verification_attempts"] = verify_count

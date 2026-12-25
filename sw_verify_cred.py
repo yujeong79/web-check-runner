@@ -87,6 +87,11 @@ PROVIDERS = [
     "openai-compat",
     "github",
     "slack",
+    "aws",
+    "aws-bedrock",
+    "vertex-ai",
+    "azure-entra",
+    "stripe",
 ]
 
 # OpenAI-compatible inference platforms: provider -> (base_url, default_model, model_prefixes)
@@ -119,6 +124,16 @@ def detect_provider(key: str) -> str:
         return "openrouter"
     if k.startswith("sk-ant-"):
         return "anthropic"
+    if k.startswith(("sk_live_", "rk_live_")):
+        return "stripe"
+    if k.startswith("ABSK"):
+        return "aws-bedrock"
+    if len(k) == 20 and k.startswith(("AKIA", "ASIA")) and k.isalnum() and k.isupper():
+        return "aws"
+    if k.startswith("{") and '"service_account"' in k:
+        return "vertex-ai"
+    if k.startswith("ya29."):
+        return "vertex-ai"
     if k.startswith("gsk_"):
         return "groq"
     if k.startswith("xai-"):
@@ -721,6 +736,39 @@ def _probe_elevenlabs(key: str, timeout: int, ua: dict, res: dict):
         res["detail"] = f"rejected/inactive ({code}): {_err_text(data)}"
 
 
+def _call_remote_verifier(
+    verify_url: str,
+    path: str,
+    payload: dict,
+    timeout: int = 60,
+) -> dict | None:
+    """Call local loopback SW_VERIFY_URL -> Reverse-WS -> modal-hub -> cred-verifier (bypassing HTTP_PROXY)."""
+    url = verify_url.rstrip("/") + path
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read(65536).decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        return {"valid": False, "billable": False, "status_code": e.code, "detail": f"cred-verifier HTTP {e.code}: {raw[:240]}"}
+    except Exception as e:
+        return {"valid": False, "billable": False, "status_code": 0, "detail": f"cred-verifier unreachable: {e}"}
+
+
 def verify(
     provider: str,
     key: str,
@@ -728,8 +776,38 @@ def verify(
     model: str = "",
     timeout: int = 15,
     min_balance_usd: float = DEFAULT_MIN_BALANCE_USD,
+    secret_key: str = "",
+    session_token: str = "",
+    workspace_id: str = "",
+    region: str = "",
+    mode: str = "triage",
+    force_refresh: bool = False,
 ) -> dict:
     key = key.strip()
+    verify_url = os.environ.get("SW_VERIFY_URL", "").strip()
+    if verify_url:
+        payload = {
+            "provider": provider,
+            "credential": key,
+            "endpoint": endpoint,
+            "model": model,
+            "timeout_sec": timeout,
+            "min_balance_usd": min_balance_usd,
+            "mode": mode,
+            "force_refresh": force_refresh,
+        }
+        if secret_key:
+            payload["secret_key"] = secret_key
+        if session_token:
+            payload["session_token"] = session_token
+        if workspace_id:
+            payload["workspace_id"] = workspace_id
+        if region:
+            payload["region"] = region
+        remote = _call_remote_verifier(verify_url, "/v1/verify", payload, timeout=max(timeout + 15, 60))
+        if isinstance(remote, dict):
+            return remote
+
     auto_detected = provider == "auto"
     if auto_detected:
         provider = detect_provider(key)
@@ -833,8 +911,15 @@ def main() -> int:
     parser.add_argument("--provider", default="auto", choices=PROVIDERS)
     parser.add_argument("--key", default="", help="Credential value (or use --key-env or stdin)")
     parser.add_argument("--key-env", default="", help="Environment variable holding credential value")
-    parser.add_argument("--endpoint", default="", help="Base URL (required for azure-openai and openai-compat)")
+    parser.add_argument("--key-file", default="", help="Path to file holding credential value (e.g. GCP SA JSON)")
+    parser.add_argument("--secret-key", default="", help="Paired secret key (e.g. AWS SecretAccessKey / Azure client_secret)")
+    parser.add_argument("--session-token", default="", help="Optional session token (e.g. AWS SessionToken)")
+    parser.add_argument("--workspace-id", default="", help="Optional workspace/project/tenant ID")
+    parser.add_argument("--region", default="", help="Optional single cloud region (e.g. us-east-1, us-central1)")
+    parser.add_argument("--endpoint", default="", help="Base URL (for azure-openai, azure-entra, and openai-compat)")
     parser.add_argument("--model", default="", help="Optional model or Azure deployment name for 1-token probe")
+    parser.add_argument("--mode", default="triage", choices=["triage", "deep"], help="Probe mode (default: triage)")
+    parser.add_argument("--fresh", action="store_true", help="Bypass cred-verifier cache and force fresh probe")
     parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds")
     parser.add_argument(
         "--min-balance-usd",
@@ -845,6 +930,9 @@ def main() -> int:
     args = parser.parse_args()
 
     key = args.key
+    if not key and args.key_file:
+        with open(args.key_file, "r", encoding="utf-8") as fh:
+            key = fh.read().strip()
     if not key and args.key_env:
         key = os.environ.get(args.key_env, "")
     if not key and not sys.stdin.isatty():
@@ -860,6 +948,12 @@ def main() -> int:
         model=args.model,
         timeout=args.timeout,
         min_balance_usd=args.min_balance_usd,
+        secret_key=args.secret_key,
+        session_token=args.session_token,
+        workspace_id=args.workspace_id,
+        region=args.region,
+        mode=args.mode,
+        force_refresh=args.fresh,
     )
     print(json.dumps(out))
     return 0 if (out.get("valid") and out.get("billable")) else 1

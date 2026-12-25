@@ -179,6 +179,9 @@ type wsInboundMsg struct {
 	JobID   string          `json:"jobId"`
 	Payload json.RawMessage `json:"payload"`
 	Proxies []string        `json:"proxies"`
+	ReqID   string          `json:"reqId"`
+	Status  int             `json:"status"`
+	Body    json.RawMessage `json:"body"`
 }
 
 type wsOutboundItem struct {
@@ -206,8 +209,9 @@ type Worker struct {
 	connMu  sync.Mutex
 	curConn *wsSession
 
-	proxyMu sync.RWMutex
-	proxy   *LocalProxyForwarder
+	proxyMu     sync.RWMutex
+	proxy       *LocalProxyForwarder
+	verifyProxy *LocalVerifyProxy
 }
 
 type wsSession struct {
@@ -339,15 +343,19 @@ func NewWorker(cfg WorkerConfig) *Worker {
 		cfg.TmpRoot = "/tmp"
 	}
 	now := time.Now()
-	return &Worker{
-		cfg:            cfg,
-		startedAt:      now,
-		stopCh:         make(chan struct{}),
-		lastActivity:   now,
+	w := &Worker{
+		cfg:              cfg,
+		startedAt:        now,
+		stopCh:           make(chan struct{}),
+		lastActivity:     now,
 		activeJobDirs:    make(map[string]struct{}),
 		activeIntentDirs: make(map[string]int),
 		activeJobPGIDs:   make(map[int]struct{}),
 	}
+	if vp, err := NewLocalVerifyProxy(w); err == nil {
+		w.verifyProxy = vp
+	}
+	return w
 }
 
 func (w *Worker) logf(format string, args ...any) {
@@ -412,6 +420,9 @@ func (w *Worker) Stop() {
 	w.proxyMu.Unlock()
 	if fwd != nil {
 		fwd.Close()
+	}
+	if w.verifyProxy != nil {
+		w.verifyProxy.Close()
 	}
 }
 
@@ -746,7 +757,7 @@ func isAllowedJobEnvKey(k string) bool {
 	}
 	switch u {
 	case "PATH", "HOME", "WORK_DIR", "INTENT_DIR", "INPUT_DIR", "TMPDIR", "TEMP", "TMP",
-		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GITHUB_TOKEN", "GH_TOKEN":
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GITHUB_TOKEN", "GH_TOKEN", "SW_VERIFY_URL":
 		return false
 	}
 	return true
@@ -1005,6 +1016,9 @@ func (w *Worker) RunJob(payload JobPayload) JobResult {
 	}
 	for k, v := range w.proxyEnvOverrides() {
 		overrides[k] = v
+	}
+	if w.verifyProxy != nil && w.verifyProxy.URL() != "" {
+		overrides["SW_VERIFY_URL"] = w.verifyProxy.URL()
 	}
 	args := []string{scriptPath}
 	if payload.Item != nil {
@@ -1287,6 +1301,10 @@ func (w *Worker) Run(ctx context.Context) error {
 			case "exec":
 				if msg.JobID != "" {
 					go w.handleExec(sess, msg.JobID, msg.Payload)
+				}
+			case "verify_cred_result":
+				if w.verifyProxy != nil && msg.ReqID != "" {
+					w.verifyProxy.Resolve(msg.ReqID, msg.Status, msg.Body)
 				}
 			case "shutdown":
 				w.stateMu.Lock()
